@@ -233,8 +233,8 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     let cloud_card = cloud_stt_card(s, k, stack);
     col().w_full().gap(16.).child(input)
         .child(section_card("Voice and pointer", controls))
-        .child(cloud_card)
         .child(voice_card)
+        .child(cloud_card)
 }
 
 const CLOUD_STT_PRESETS: &[(&str, &str, &str)] = &[
