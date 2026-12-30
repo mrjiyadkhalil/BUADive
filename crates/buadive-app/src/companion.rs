@@ -249,6 +249,10 @@ pub struct CompanionState {
     gemini_key_edit: TextEdit,
     freebuff_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
+    cloud_stt_key_edit: TextEdit,
+    cloud_stt_url_edit: TextEdit,
+    cloud_stt_model_edit: TextEdit,
+    cloud_stt_lang_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
 
@@ -332,6 +336,10 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
+            cloud_stt_key_edit: TextEdit::new(&cfg.voice.cloud.api_key),
+            cloud_stt_url_edit: TextEdit::new(&cfg.voice.cloud.base_url),
+            cloud_stt_model_edit: TextEdit::new(&cfg.voice.cloud.model),
+            cloud_stt_lang_edit: TextEdit::new(&cfg.voice.cloud.language),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -343,7 +351,8 @@ impl CompanionState {
             preview_startup: None,
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
-            speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
+            speech_installed: cfg.voice.cloud.enabled
+                || SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
             live_word_steer: true,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
@@ -483,6 +492,10 @@ impl CompanionState {
             gemini_key_edit: TextEdit::new(""),
             freebuff_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
+            cloud_stt_key_edit: TextEdit::new(""),
+            cloud_stt_url_edit: TextEdit::new(""),
+            cloud_stt_model_edit: TextEdit::new("whisper-1"),
+            cloud_stt_lang_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
             recording_hotkey: false,
@@ -852,6 +865,7 @@ impl CompanionState {
     fn activate_speech_model(&mut self, status: &str) {
         let label = self.speech_model.label();
         self.cfg_snapshot.voice.enabled = true;
+        self.cfg_snapshot.voice.cloud.enabled = false;
         self.speech_installed = true;
         self.commit_config(true);
         if let Some(d) = &self.deps {
@@ -860,6 +874,22 @@ impl CompanionState {
             self.voice_ui.backend_label = format!("Loading {label}…");
         }
         self.toast = Some(format!("{label} {status}"));
+    }
+
+    fn apply_cloud_stt(&mut self) {
+        self.cfg_snapshot.voice.enabled = true;
+        self.speech_installed = self.cfg_snapshot.voice.cloud.enabled
+            || self.speech_model.installed_path().is_some();
+        self.commit_config(true);
+        if let Some(d) = &self.deps {
+            d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.last_error = None;
+            self.voice_ui.backend_label = if self.cfg_snapshot.voice.cloud.enabled {
+                format!("Connecting {}…", self.cfg_snapshot.voice.cloud.resolved_model())
+            } else {
+                format!("Loading {}…", self.speech_model.label())
+            };
+        }
     }
 
     fn install_voice(&mut self) {
@@ -1293,6 +1323,10 @@ impl CompanionState {
         api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.cloud.api_key = self.cloud_stt_key_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.cloud.base_url = self.cloud_stt_url_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.cloud.model = self.cloud_stt_model_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.cloud.language = self.cloud_stt_lang_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
             let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);

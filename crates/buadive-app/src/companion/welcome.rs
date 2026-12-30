@@ -133,7 +133,7 @@ pub(super) fn welcome_note(providers: &[ProviderStatus]) -> String {
 }
 
 pub(super) fn speech_model_banner(s: &CompanionState, k: &Kit) -> Option<El> {
-    if s.speech_installed && s.installing.is_none() {
+    if s.cfg_snapshot.voice.cloud.enabled || (s.speech_installed && s.installing.is_none()) {
         return None;
     }
     let model = s.speech_model.label();
