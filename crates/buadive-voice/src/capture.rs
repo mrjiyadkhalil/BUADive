@@ -1,6 +1,7 @@
 #[cfg(all(test, windows, target_arch = "x86_64"))]
 mod replay;
 
+use crate::cloud_stt::CloudSttEngine;
 use crate::corrector::ContextSpeechCorrector;
 use crate::ffi::TranscribeEngine;
 use crate::resampler::Resampler16k;
@@ -38,6 +39,104 @@ pub struct VoiceUiState {
     pub rms_level: f32,
     pub waveform: [f32; 16],
     pub last_error: Option<String>,
+}
+
+trait SttRecognizer {
+    fn begin_stream(&mut self) -> Result<()>;
+    fn feed_voiced(&mut self, samples: &[f32], voiced: bool) -> Result<String>;
+    fn finalize(&mut self) -> Result<String>;
+    fn reset(&mut self);
+    fn allows_fuzzy_names(&self) -> bool;
+    #[cfg(target_os = "linux")]
+    fn decoded_through_pause(&self) -> bool;
+}
+
+impl SttRecognizer for TranscribeEngine {
+    fn begin_stream(&mut self) -> Result<()> {
+        TranscribeEngine::begin_stream(self)
+    }
+    fn feed_voiced(&mut self, samples: &[f32], voiced: bool) -> Result<String> {
+        TranscribeEngine::feed_voiced(self, samples, voiced)
+    }
+    fn finalize(&mut self) -> Result<String> {
+        TranscribeEngine::finalize(self)
+    }
+    fn reset(&mut self) {
+        TranscribeEngine::reset(self)
+    }
+    fn allows_fuzzy_names(&self) -> bool {
+        TranscribeEngine::allows_fuzzy_names(self)
+    }
+    #[cfg(target_os = "linux")]
+    fn decoded_through_pause(&self) -> bool {
+        TranscribeEngine::decoded_through_pause(self)
+    }
+}
+
+enum SttBackend {
+    Local(TranscribeEngine),
+    Cloud(CloudSttEngine),
+}
+
+impl SttBackend {
+    fn load_for_voice(cfg: &VoiceConfig) -> Result<Self> {
+        if cfg.cloud.enabled {
+            Ok(Self::Cloud(CloudSttEngine::new(&cfg.cloud)?))
+        } else {
+            Ok(Self::Local(TranscribeEngine::load_for_voice(cfg)?))
+        }
+    }
+
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    fn backend_label(&self) -> String {
+        match self {
+            Self::Local(eng) => format!("{} (transcribe.cpp {})", eng.model_label(), eng.version()),
+            Self::Cloud(eng) => eng.backend_label(),
+        }
+    }
+}
+
+impl SttRecognizer for SttBackend {
+    fn begin_stream(&mut self) -> Result<()> {
+        match self {
+            Self::Local(e) => e.begin_stream(),
+            Self::Cloud(e) => e.begin_stream(),
+        }
+    }
+    fn feed_voiced(&mut self, samples: &[f32], voiced: bool) -> Result<String> {
+        match self {
+            Self::Local(e) => e.feed_voiced(samples, voiced),
+            Self::Cloud(e) => e.feed_voiced(samples, voiced),
+        }
+    }
+    fn finalize(&mut self) -> Result<String> {
+        match self {
+            Self::Local(e) => e.finalize(),
+            Self::Cloud(e) => e.finalize(),
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            Self::Local(e) => e.reset(),
+            Self::Cloud(e) => e.reset(),
+        }
+    }
+    fn allows_fuzzy_names(&self) -> bool {
+        match self {
+            Self::Local(e) => e.allows_fuzzy_names(),
+            Self::Cloud(_) => true,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn decoded_through_pause(&self) -> bool {
+        match self {
+            Self::Local(e) => e.decoded_through_pause(),
+            Self::Cloud(_) => false,
+        }
+    }
 }
 
 enum VoiceCmd {
@@ -306,14 +405,14 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let mut engine: Option<TranscribeEngine> = None;
+    let mut engine: Option<SttBackend> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
     if cfg.enabled {
-        match TranscribeEngine::load_for_voice(cfg) {
+        match SttBackend::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
-                tracing::info!("Local STT ready: {}", label);
+                let label = eng.backend_label();
+                tracing::info!("STT ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
                 st.ready = true;
@@ -324,12 +423,16 @@ fn run_with_config(
                 engine = Some(eng);
             }
             Err(e) => {
-                tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
+                tracing::warn!("STT unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
                 st.unloaded_idle = false;
                 st.reloading = false;
-                st.backend_label = "Text mode (local speech model unavailable)".into();
+                st.backend_label = if cfg.cloud.enabled {
+                    "Text mode (cloud speech API not configured)".into()
+                } else {
+                    "Text mode (local speech model unavailable)".into()
+                };
                 st.last_error = Some(format!("{e:#}"));
             }
         }
@@ -376,10 +479,10 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match TranscribeEngine::load_for_voice(cfg) {
+                match SttBackend::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
-                        tracing::info!("Reloaded local STT on shortcut wake: {}", label);
+                        let label = eng.backend_label();
+                        tracing::info!("Reloaded STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
                         vad = Some(VadEngine::load_or_fallback(
@@ -527,7 +630,7 @@ fn run_with_config(
 
         // Idle / muted: block on commands with 0% CPU usage; if `idle_unload_secs > 0` and
         // the STT model is still loaded in RAM, wake once when the timeout expires to free it!
-        let cmd_res = if cfg.idle_unload_secs > 0 && engine.is_some() {
+        let cmd_res = if cfg.idle_unload_secs > 0 && engine.as_ref().is_some_and(SttBackend::is_local) {
             let limit = Duration::from_secs(cfg.idle_unload_secs);
             let remaining = limit.saturating_sub(idle_since.elapsed());
             if remaining.is_zero() {
@@ -739,7 +842,7 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
-    stt: &mut TranscribeEngine,
+    stt: &mut impl SttRecognizer,
     steerer: &mut IncrementalWordSteerer,
     vad: &mut VadEngine,
     hub: &SteeringHub,
@@ -1114,7 +1217,14 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
             let max_len = speech_frames >= 900;
             if (finish && acc.len() < 512) || vad_done || max_len {
-                let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                let final_text = match stt.finalize() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::warn!("STT finalize failed: {e:#}");
+                        ui.write().last_error = Some(format!("{e:#}"));
+                        last_partial.clone()
+                    }
+                };
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {

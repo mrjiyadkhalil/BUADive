@@ -230,8 +230,189 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             ));
     #[cfg(all(windows, target_arch = "x86_64"))]
     let controls = controls.child(spoken_replies(s, k, stack));
+    let cloud_card = cloud_stt_card(s, k, stack);
     col().w_full().gap(16.).child(input)
-        .child(section_card("Voice and pointer", controls)).child(voice_card)
+        .child(section_card("Voice and pointer", controls))
+        .child(cloud_card)
+        .child(voice_card)
+}
+
+const CLOUD_STT_PRESETS: &[(&str, &str, &str)] = &[
+    ("OpenAI (gpt-4o-mini)", "", "gpt-4o-mini-transcribe"),
+    ("OpenAI Whisper", "", "whisper-1"),
+    ("Groq (Fast)", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo"),
+    ("Fireworks", "https://api.fireworks.ai/inference/v1", "whisper-v3-turbo"),
+    ("Together", "https://api.together.xyz/v1", "openai/whisper-large-v3"),
+];
+
+fn cloud_stt_card(s: &CompanionState, k: &Kit, stack: bool) -> El {
+    let enabled = s.cfg_snapshot.voice.cloud.enabled;
+    let mut body = col().w_full().gap(12.).child(toggle_row(
+        "Use Cloud Speech API (OpenAI-compatible)",
+        "Send spoken utterances to an OpenAI-compatible /audio/transcriptions endpoint instead of a local model. Works with OpenAI, Groq, Fireworks, Together, or any custom URL.",
+        enabled,
+        "sw-cloud-stt-enabled",
+        |s: &mut CompanionState| {
+            s.cfg_snapshot.voice.cloud.enabled = !s.cfg_snapshot.voice.cloud.enabled;
+            s.apply_cloud_stt();
+        },
+        k,
+    ));
+
+    if enabled {
+        let mut presets = row().w_full().flex_wrap().gap(6.0).items_center();
+        presets = presets.child(field_label("Presets"));
+        for &(label, url, model) in CLOUD_STT_PRESETS {
+            let active = s.cloud_stt_url_edit.text.trim().eq_ignore_ascii_case(url)
+                && s.cloud_stt_model_edit.text.trim().eq_ignore_ascii_case(model);
+            let target_url = url.to_string();
+            let target_model = model.to_string();
+            presets = presets.child(
+                row()
+                    .key(format!("cloud-stt-preset-{label}"))
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(5.0)
+                    .fill(if active { bg_hover() } else { bg_elevated() })
+                    .border(
+                        1.0,
+                        if active {
+                            text_primary().alpha(0.55)
+                        } else {
+                            border_subtle()
+                        },
+                    )
+                    .hover(bg_hover())
+                    .on_press(move |s: &mut CompanionState| {
+                        s.cloud_stt_url_edit = TextEdit::new(&target_url);
+                        s.cloud_stt_model_edit = TextEdit::new(&target_model);
+                        s.apply_cloud_stt();
+                    })
+                    .child(
+                        text(label)
+                            .font(inter_style(11.0, if active { 600.0 } else { 400.0 }).lh(14.0))
+                            .color(if active { text_primary() } else { text_muted() }),
+                    ),
+            );
+        }
+
+        let key_input = TextInput::new(&s.cloud_stt_key_edit)
+            .secure()
+            .width(None)
+            .placeholder("sk-... / gsk_...")
+            .on_edit(|s: &mut CompanionState| &mut s.cloud_stt_key_edit)
+            .on_blur(|s: &mut CompanionState, _| s.apply_cloud_stt())
+            .label("Cloud Speech API key")
+            .build(k);
+
+        let url_input = TextInput::new(&s.cloud_stt_url_edit)
+            .width(None)
+            .placeholder("https://api.openai.com/v1")
+            .on_edit(|s: &mut CompanionState| &mut s.cloud_stt_url_edit)
+            .on_blur(|s: &mut CompanionState, _| s.apply_cloud_stt())
+            .label("Base URL (optional)")
+            .build(k);
+
+        let model_input = TextInput::new(&s.cloud_stt_model_edit)
+            .width(None)
+            .placeholder("whisper-1")
+            .on_edit(|s: &mut CompanionState| &mut s.cloud_stt_model_edit)
+            .on_blur(|s: &mut CompanionState, _| s.apply_cloud_stt())
+            .label("Model")
+            .build(k);
+
+        let lang_input = TextInput::new(&s.cloud_stt_lang_edit)
+            .width(None)
+            .placeholder("auto (e.g. en, bn)")
+            .on_edit(|s: &mut CompanionState| &mut s.cloud_stt_lang_edit)
+            .on_blur(|s: &mut CompanionState, _| s.apply_cloud_stt())
+            .label("Language (optional)")
+            .build(k);
+
+        let status_el = if let Some(ref err) = s.voice_ui.last_error {
+            text(err.clone())
+                .font(inter_style(12.0, 500.).lh(16.))
+                .color(warning_color())
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+        } else {
+            text(s.voice_ui.backend_label.clone())
+                .font(inter_style(12.0, 500.).lh(16.))
+                .color(if s.voice_ui.ready { success_color() } else { text_muted() })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+        };
+
+        body = body
+            .child(presets)
+            .child(
+                (if stack { col() } else { row() })
+                    .w_full()
+                    .gap(12.)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(field_label("API key"))
+                            .child(key_input),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(field_label("Base URL (blank = OpenAI)"))
+                            .child(url_input),
+                    ),
+            )
+            .child(
+                (if stack { col() } else { row() })
+                    .w_full()
+                    .gap(12.)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(field_label("Model"))
+                            .child(model_input),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(field_label("Language hint (optional)"))
+                            .child(lang_input),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_center()
+                    .child(
+                        Button::new("Apply & reload")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut CompanionState| s.apply_cloud_stt())
+                            .build(k)
+                            .key("btn-apply-cloud-stt"),
+                    )
+                    .child(status_el),
+            );
+    }
+
+    section_card("Cloud Speech API", body)
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

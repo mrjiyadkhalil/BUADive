@@ -229,6 +229,83 @@ fn default_voice_idle_unload_secs() -> u64 {
     300
 }
 
+fn default_cloud_stt_model() -> String {
+    "whisper-1".to_string()
+}
+
+/// Configuration for cloud OpenAI-compatible `/audio/transcriptions` speech-to-text APIs
+/// (OpenAI Whisper / gpt-4o-transcribe, Groq, Fireworks, Together, or any custom endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSttConfig {
+    /// When true, route microphone utterances to the cloud STT API instead of local `transcribe.dll`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// OpenAI-compatible base URL (empty = `https://api.openai.com/v1`).
+    #[serde(default)]
+    pub base_url: String,
+    /// Bearer API key for the cloud STT endpoint.
+    #[serde(default)]
+    pub api_key: String,
+    /// Transcription model ID (e.g. `whisper-1`, `gpt-4o-mini-transcribe`, `whisper-large-v3-turbo`).
+    #[serde(default = "default_cloud_stt_model")]
+    pub model: String,
+    /// Optional ISO-639-1 language hint (e.g. `en`, `bn`; empty = auto-detect).
+    #[serde(default)]
+    pub language: String,
+}
+
+impl Default for CloudSttConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            api_key: String::new(),
+            model: default_cloud_stt_model(),
+            language: String::new(),
+        }
+    }
+}
+
+impl CloudSttConfig {
+    pub const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
+
+    pub fn resolved_base_url(&self) -> &str {
+        let trimmed = self.base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            Self::DEFAULT_BASE_URL
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn transcriptions_url(&self) -> String {
+        let base = self.resolved_base_url();
+        if base.ends_with("/audio/transcriptions") {
+            base.to_string()
+        } else {
+            format!("{base}/audio/transcriptions")
+        }
+    }
+
+    pub fn resolved_model(&self) -> &str {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            "whisper-1"
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn resolved_language(&self) -> Option<&str> {
+        let trimmed = self.language.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VoiceFeedbackMode {
@@ -308,6 +385,9 @@ pub struct VoiceConfig {
     /// Automatically unload the local STT model from RAM after this many idle seconds (0 = never unload)
     #[serde(default = "default_voice_idle_unload_secs")]
     pub idle_unload_secs: u64,
+    /// Optional cloud OpenAI-compatible speech-to-text API configuration.
+    #[serde(default)]
+    pub cloud: CloudSttConfig,
 }
 
 /// Speech library, speech model and voice detector.
@@ -390,6 +470,7 @@ impl Default for VoiceConfig {
             speaker_threshold: default_speaker_threshold(),
             feedback_mode: VoiceFeedbackMode::Silent,
             idle_unload_secs: default_voice_idle_unload_secs(),
+            cloud: CloudSttConfig::default(),
         }
     }
 }
